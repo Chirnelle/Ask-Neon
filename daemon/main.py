@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -1458,6 +1459,8 @@ class AdvisorDaemon:
         self.local_auth.started_at = self.started_at
         self.remote_auth = remote_auth or RemoteAuthManager(
             initial_paused=config.paused_writes,
+            access_token_ttl=int(getattr(config, "remote_access_token_ttl_seconds", 30 * 24 * 3600)),
+            rotate_refresh_tokens=bool(getattr(config, "remote_rotate_refresh_tokens", True)),
             audit_callback=self._audit_auth,
             public_url_provider=self._public_url,
             state_path=self.home_dir / "remote_oauth_state.json",
@@ -1522,6 +1525,9 @@ class AdvisorDaemon:
             "pinned": False,
             "has_open_actions": False,
             "theme": "dark",
+            "cover_mode": "orb",
+            "cover_scope": "chat_panel",
+            "cover_rect": None,
         }
         self._pending_chat_sync: dict[str, Any] | None = None
         self._bridge_pwa_health: dict[str, Any] = {
@@ -2639,8 +2645,15 @@ class AdvisorDaemon:
         if mode not in ("pwa_shell", "embedded_legacy", "overlay_proxy"):
             mode = getattr(config, "dialog_shell_mode", "overlay_proxy") or "overlay_proxy"
         dock_mode = state.get("dock_mode")
-        if dock_mode not in ("popover", "dock_right"):
+        if dock_mode not in ("popover", "dock_right", "cover_chat"):
             dock_mode = getattr(config, "shell_dock_mode", "popover") or "popover"
+        cover_mode = state.get("cover_mode")
+        if cover_mode not in ("orb", "cover", "peek"):
+            cover_mode = "orb"
+        cover_scope = state.get("cover_scope")
+        if cover_scope not in ("chat_panel", "full_client"):
+            cover_scope = "chat_panel"
+        cover_rect = self._normalize_cover_rect(state.get("cover_rect")) if callable(getattr(self, "_normalize_cover_rect", None)) else None
         topmost = state.get("topmost")
         if not isinstance(topmost, bool):
             topmost = bool(getattr(config, "shell_topmost", False))
@@ -2801,6 +2814,10 @@ class AdvisorDaemon:
             "auth_required": bool(auth_required),
             "dom_health": dom_health,
             "dock_mode": dock_mode,
+            "cover_mode": cover_mode,
+            "cover_scope": cover_scope,
+            "cover_rect": cover_rect,
+            "cover_active": bool(cover_mode == "cover"),
             "topmost": bool(topmost),
             "focus_css": bool(focus_css),
             "inactive_opacity": int(inactive_opacity),
@@ -2936,13 +2953,37 @@ class AdvisorDaemon:
             updates["mode"] = mode_val
         if payload.get("dock_mode") is not None:
             dock_val = payload.get("dock_mode")
-            if dock_val not in ("popover", "dock_right"):
+            if dock_val not in ("popover", "dock_right", "cover_chat"):
                 return (
                     False,
                     "INVALID_DOCK_MODE",
                     "dock_mode must be popover or dock_right",
                 )
             updates["dock_mode"] = dock_val
+        requested_cover_mode: Any = None
+        requested_cover_scope: Any = None
+        requested_cover_rect: dict[str, float] | None = None
+        if payload.get("cover_mode") is not None:
+            cm_val = payload.get("cover_mode")
+            if cm_val not in ("orb", "cover", "peek"):
+                return False, "INVALID_COVER_MODE", "cover_mode must be orb, cover or peek"
+            updates["cover_mode"] = cm_val
+            requested_cover_mode = cm_val
+        if payload.get("cover_scope") is not None:
+            cs_val = payload.get("cover_scope")
+            if cs_val not in ("chat_panel", "full_client"):
+                return False, "INVALID_COVER_SCOPE", "cover_scope must be chat_panel or full_client"
+            updates["cover_scope"] = cs_val
+            requested_cover_scope = cs_val
+        raw_cover_rect = payload.get("cover_rect")
+        if raw_cover_rect is None and "conversation_rect" in payload:
+            raw_cover_rect = payload.get("conversation_rect")
+        if raw_cover_rect is not None:
+            norm_cover_rect = self._normalize_cover_rect(raw_cover_rect)
+            if norm_cover_rect is None:
+                return False, "INVALID_COVER_RECT", "cover_rect must have finite left, top, width>0, height>0"
+            updates["cover_rect"] = norm_cover_rect
+            requested_cover_rect = norm_cover_rect
         if "topmost" in payload and payload.get("topmost") is not None:
             if not isinstance(payload.get("topmost"), bool):
                 return False, "INVALID_TOPMOST", "topmost must be a boolean"
@@ -3021,7 +3062,13 @@ class AdvisorDaemon:
                 self._schedule_background_engine()
             except Exception:
                 pass
-        if "dock_mode" in updates and previous.get("dock_mode") != state.get("dock_mode"):
+        if (
+            "dock_mode" in updates
+            and previous.get("dock_mode") != state.get("dock_mode")
+            and previous.get("cover_mode", "orb") != "cover"
+            and state.get("cover_mode", "orb") != "cover"
+            and state.get("dock_mode") != "cover_chat"
+        ):
             visible = False
             try:
                 status = self.window_shell.status()
@@ -3053,6 +3100,17 @@ class AdvisorDaemon:
             self.window_shell.start_focus_watch(
                 inactive_opacity=int(state.get("inactive_opacity") or 192)
             )
+        ok_cov, err_cov, msg_cov = self._apply_cover_sync_from_payload(
+            payload,
+            updates,
+            requested_cover_mode,
+            requested_cover_scope,
+            requested_cover_rect,
+            previous,
+            state,
+        )
+        if not ok_cov:
+            return False, err_cov, msg_cov
         return True, None, None
 
     def request_gemini_ui_switch(
@@ -7492,6 +7550,289 @@ class AdvisorDaemon:
             }
         return {"ok": True, **ack_fields}
 
+    def _normalize_cover_rect(self, raw: Any) -> dict[str, float] | None:
+        if not isinstance(raw, dict):
+            return None
+        vals = [raw.get("left"), raw.get("top"), raw.get("width"), raw.get("height")]
+        if any(isinstance(v, bool) for v in vals):
+            return None
+        try:
+            left, top, width, height = (float(v) for v in vals)
+            dpr_raw = raw.get("dpr", 1.0)
+            if isinstance(dpr_raw, bool):
+                dpr_raw = 1.0
+            dpr = float(dpr_raw) if dpr_raw is not None else 1.0
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (left, top, width, height, dpr)):
+            return None
+        if width <= 0 or height <= 0:
+            return None
+        dpr = max(0.5, min(4.0, dpr))
+        return {"left": left, "top": top, "width": width, "height": height, "dpr": dpr}
+
+    def _set_cover_state(
+        self,
+        target_mode: Any,
+        *,
+        cover_scope: Any = None,
+        cover_rect: Any = None,
+        explicit_user_action: bool = False,
+        trigger_source: str = "",
+    ) -> tuple[bool, str | None, str | None, dict[str, Any]]:
+        if target_mode not in ("orb", "cover", "peek"):
+            return False, "INVALID_COVER_MODE", "cover_mode must be orb, cover or peek", {}
+        if cover_scope is not None and cover_scope not in ("chat_panel", "full_client"):
+            return False, "INVALID_COVER_SCOPE", "cover_scope must be chat_panel or full_client", {}
+        norm: dict[str, float] | None = None
+        if cover_rect is not None:
+            norm = self._normalize_cover_rect(cover_rect)
+            if norm is None:
+                return False, "INVALID_COVER_RECT", "cover_rect must have finite left, top, width>0, height>0", {}
+        with self._shell_lock:
+            prev = dict(self._shell_state)
+        scope = cover_scope if cover_scope is not None else (prev.get("cover_scope") or "chat_panel")
+        if scope not in ("chat_panel", "full_client"):
+            scope = "chat_panel"
+        stored_rect = norm if norm is not None else self._normalize_cover_rect(prev.get("cover_rect"))
+        shell = getattr(self, "window_shell", None)
+        try:
+            if target_mode == "cover":
+                if not explicit_user_action:
+                    return False, "EXPLICIT_USER_ACTION_REQUIRED", "entering cover mode requires explicit_user_action", {}
+                if shell is None or not hasattr(shell, "enter_cover"):
+                    return False, "COVER_UNSUPPORTED", "window shell cover API unavailable", {}
+                anchor = ({"cover_rect": stored_rect, "dpr": stored_rect.get("dpr", 1.0)} if stored_rect else None)
+                result = shell.enter_cover(
+                    anchor=anchor,
+                    cover_scope=scope,
+                    explicit_user_action=True,
+                    trigger_source=trigger_source or "daemon_cover",
+                )
+                if not isinstance(result, dict):
+                    result = {"ok": bool(result)}
+                if not bool(result.get("ok")):
+                    try:
+                        shell.hide_web_window(explicit_user_action=False)
+                    except Exception:
+                        pass
+                    with self._shell_lock:
+                        self._shell_state["cover_mode"] = "orb"
+                        self._shell_state["cover_scope"] = scope
+                        self._shell_state["cover_rect"] = stored_rect
+                        if self._shell_state.get("dock_mode") == "cover_chat":
+                            self._shell_state["dock_mode"] = "popover"
+                    return False, str(result.get("error_code") or "COVER_ENTER_FAILED"), "failed to enter cover mode", result
+                with self._shell_lock:
+                    self._shell_state["cover_mode"] = "cover"
+                    self._shell_state["cover_scope"] = scope
+                    self._shell_state["dock_mode"] = "cover_chat"
+                    if norm is not None:
+                        self._shell_state["cover_rect"] = norm
+                return True, None, None, result
+            if target_mode == "peek":
+                result = {}
+                if shell is not None and hasattr(shell, "hide_web_window"):
+                    result = shell.hide_web_window(explicit_user_action=False)
+                if not isinstance(result, dict):
+                    result = {}
+                with self._shell_lock:
+                    self._shell_state["cover_mode"] = "peek"
+                    self._shell_state["cover_scope"] = scope
+                    if norm is not None:
+                        self._shell_state["cover_rect"] = norm
+                    if self._shell_state.get("dock_mode") == "cover_chat":
+                        self._shell_state["dock_mode"] = "popover"
+                return True, None, None, result
+            result = {}
+            if shell is not None:
+                active = bool(getattr(shell, "_cover_active", False))
+                if active and hasattr(shell, "exit_cover"):
+                    result = shell.exit_cover(
+                        explicit_user_action=explicit_user_action,
+                        trigger_source=trigger_source or "daemon_exit_cover",
+                        park_hidden=True,
+                    )
+                elif hasattr(shell, "hide_web_window"):
+                    result = shell.hide_web_window(explicit_user_action=False)
+            if not isinstance(result, dict):
+                result = {}
+            with self._shell_lock:
+                self._shell_state["cover_mode"] = "orb"
+                self._shell_state["cover_scope"] = scope
+                if norm is not None:
+                    self._shell_state["cover_rect"] = norm
+                if self._shell_state.get("dock_mode") == "cover_chat":
+                    self._shell_state["dock_mode"] = "popover"
+            return True, None, None, result
+        except Exception as exc:
+            with self._shell_lock:
+                self._shell_state["cover_mode"] = prev.get("cover_mode", "orb")
+            return False, "COVER_TRANSITION_FAILED", str(exc), {}
+
+    def _handle_overlay_cover_action(
+        self, name: str, payload: dict[str, Any], ctype: Any, sid: Any, ag_id: Any
+    ) -> dict[str, Any]:
+        def ack(ok: bool, **extra: Any) -> dict[str, Any]:
+            snap = self._broadcast_shell_state()
+            with self._shell_lock:
+                cm = self._shell_state.get("cover_mode", "orb")
+                cs = self._shell_state.get("cover_scope", "chat_panel")
+            return self._overlay_ack(
+                ctype,
+                ok=ok,
+                action=name,
+                shell_state=snap,
+                cover_mode=cm,
+                cover_scope=cs,
+                advisor_session_id=sid,
+                ag_session_id=ag_id,
+                **extra,
+            )
+        raw_rect: Any = None
+        for key in ("cover_rect", "conversation_rect", "rect"):
+            if isinstance(payload.get(key), dict):
+                raw_rect = payload.get(key)
+                break
+        if raw_rect is None and any(k in payload for k in ("left", "top", "width", "height")):
+            raw_rect = {k: payload.get(k) for k in ("left", "top", "width", "height", "dpr") if k in payload}
+        rect: dict[str, float] | None = None
+        if raw_rect is not None:
+            rect = self._normalize_cover_rect(raw_rect)
+            if rect is None:
+                return ack(False, error="INVALID_COVER_RECT", message="cover_rect must include finite left, top, width>0, height>0")
+        scope = payload.get("cover_scope") if payload.get("cover_scope") is not None else payload.get("scope")
+        if scope is not None and scope not in ("chat_panel", "full_client"):
+            return ack(False, error="INVALID_COVER_SCOPE", message="cover_scope must be chat_panel or full_client")
+        trig = str(payload.get("trigger_source") or ("overlay_" + name))
+        if name in ("enter_cover", "cover_enter"):
+            explicit = payload.get("explicit_user_action", True)
+            ok, err_code, msg, result = self._set_cover_state(
+                "cover", cover_scope=scope, cover_rect=rect,
+                explicit_user_action=bool(explicit), trigger_source=trig,
+            )
+            if not ok:
+                return ack(False, error=err_code, message=msg, window=result)
+            return ack(True, window=result)
+        if name in ("set_cover_peek", "cover_peek"):
+            ok, err_code, msg, result = self._set_cover_state(
+                "peek", cover_scope=scope, cover_rect=rect,
+                explicit_user_action=False, trigger_source=trig,
+            )
+            if not ok:
+                return ack(False, error=err_code, message=msg, window=result)
+            return ack(True, window=result)
+        if name in ("exit_cover", "cover_exit"):
+            explicit = payload.get("explicit_user_action", True)
+            ok, err_code, msg, result = self._set_cover_state(
+                "orb", cover_scope=scope, cover_rect=rect,
+                explicit_user_action=bool(explicit), trigger_source=trig,
+            )
+            if not ok:
+                return ack(False, error=err_code, message=msg, window=result)
+            return ack(True, window=result)
+        if name == "set_cover_mode":
+            target = payload.get("cover_mode") or payload.get("mode")
+            if target not in ("orb", "cover", "peek"):
+                return ack(False, error="INVALID_COVER_MODE", message="cover_mode must be orb, cover or peek")
+            explicit = payload.get("explicit_user_action", False)
+            ok, err_code, msg, result = self._set_cover_state(
+                target, cover_scope=scope, cover_rect=rect,
+                explicit_user_action=bool(explicit), trigger_source=trig,
+            )
+            if not ok:
+                return ack(False, error=err_code, message=msg, window=result)
+            return ack(True, window=result)
+        if name == "set_cover_scope":
+            if scope is None:
+                return ack(False, error="INVALID_COVER_SCOPE", message="cover_scope must be chat_panel or full_client")
+            with self._shell_lock:
+                self._shell_state["cover_scope"] = scope
+                cur_mode = self._shell_state.get("cover_mode", "orb")
+                stored = self._normalize_cover_rect(self._shell_state.get("cover_rect"))
+            result: dict[str, Any] = {}
+            if cur_mode == "cover":
+                effective_rect = rect or stored
+                anchor = ({"cover_rect": effective_rect, "dpr": effective_rect.get("dpr", 1.0)} if effective_rect else None)
+                try:
+                    result = self.window_shell.update_cover_rect(
+                        anchor=anchor, cover_scope=scope, trigger_source="overlay_set_cover_scope"
+                    )
+                except Exception as exc:
+                    result = {"ok": False, "error": str(exc)}
+            return ack(True, window=result if isinstance(result, dict) else {})
+        if name in ("report_cover_rect", "cover_rect_report"):
+            if rect is None:
+                return ack(False, error="INVALID_COVER_RECT", message="cover_rect must include finite left, top, width>0, height>0")
+            with self._shell_lock:
+                self._shell_state["cover_rect"] = rect
+                if scope is not None:
+                    self._shell_state["cover_scope"] = scope
+                cur_mode = self._shell_state.get("cover_mode", "orb")
+                cur_scope = self._shell_state.get("cover_scope", "chat_panel")
+            result = {}
+            if cur_mode == "cover":
+                try:
+                    result = self.window_shell.update_cover_rect(
+                        anchor={"cover_rect": rect, "dpr": rect.get("dpr", 1.0)},
+                        cover_scope=cur_scope,
+                        trigger_source="overlay_report_cover_rect",
+                    )
+                except Exception as exc:
+                    result = {"ok": False, "error": str(exc)}
+            return ack(True, window=result if isinstance(result, dict) else {})
+        return ack(False, error="UNKNOWN_ACTION", message="unknown cover action")
+
+    def _apply_cover_sync_from_payload(
+        self, payload, updates, req_mode, req_scope, req_rect, previous, state
+    ) -> tuple[bool, str | None, str | None]:
+        target_mode = req_mode
+        if target_mode is None and updates.get("dock_mode") == "cover_chat":
+            target_mode = "cover"
+        if (
+            target_mode is None
+            and previous.get("cover_mode") == "cover"
+            and updates.get("dock_mode") in ("popover", "dock_right")
+        ):
+            target_mode = "orb"
+        if target_mode is None and req_scope is None and req_rect is None:
+            return True, None, None
+        sync_mode = target_mode or str(state.get("cover_mode") or "orb")
+        sync_scope = req_scope if req_scope is not None else state.get("cover_scope")
+        if sync_mode == "cover" and target_mode is None:
+            with self._shell_lock:
+                if req_scope is not None:
+                    self._shell_state["cover_scope"] = req_scope
+                if req_rect is not None:
+                    self._shell_state["cover_rect"] = req_rect
+                cur_rect = self._normalize_cover_rect(self._shell_state.get("cover_rect"))
+                cur_scope = self._shell_state.get("cover_scope") or "chat_panel"
+            anchor_cov = ({"cover_rect": cur_rect, "dpr": cur_rect.get("dpr", 1.0)} if cur_rect else None)
+            try:
+                upd_res = self.window_shell.update_cover_rect(
+                    anchor=anchor_cov, cover_scope=cur_scope, trigger_source="apply_shell_mode_payload"
+                )
+            except Exception as exc:
+                upd_res = {"ok": False, "error": str(exc)}
+            if not (isinstance(upd_res, dict) and upd_res.get("ok")):
+                return False, "COVER_UPDATE_FAILED", "failed to update cover geometry"
+            return True, None, None
+        ok_cov, err_cov, msg_cov, _res = self._set_cover_state(
+            sync_mode,
+            cover_scope=sync_scope,
+            cover_rect=req_rect,
+            explicit_user_action=bool(payload.get("explicit_user_action", False)),
+            trigger_source="apply_shell_mode_payload",
+        )
+        if not ok_cov:
+            with self._shell_lock:
+                self._shell_state["cover_mode"] = previous.get("cover_mode", "orb")
+                self._shell_state["cover_scope"] = previous.get("cover_scope", "chat_panel")
+                self._shell_state["cover_rect"] = previous.get("cover_rect")
+                self._shell_state["dock_mode"] = previous.get("dock_mode", "popover")
+            return False, err_cov, msg_cov
+        return True, None, None
+
     def _handle_shell_window_command(
         self, payload: dict[str, Any], ctype: str
     ) -> dict[str, Any]:
@@ -10647,6 +10988,19 @@ class AdvisorDaemon:
                 result = dict(result)
                 ok = bool(result.pop("ok", False))
                 return self._overlay_ack(ctype, ok=ok, action=name, **result)
+            if name in (
+                "enter_cover",
+                "cover_enter",
+                "set_cover_peek",
+                "cover_peek",
+                "exit_cover",
+                "cover_exit",
+                "set_cover_mode",
+                "set_cover_scope",
+                "report_cover_rect",
+                "cover_rect_report",
+            ):
+                return self._handle_overlay_cover_action(name, payload, ctype, sid, ag_id)
             if name == "shell_window_command":
                 return self._handle_shell_window_command(payload, ctype)
             if name == "toggle_shell_window":
