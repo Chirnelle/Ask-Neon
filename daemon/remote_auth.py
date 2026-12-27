@@ -339,6 +339,7 @@ class RemoteAuthManager:
         clock: Callable[[], float] | None = None,
         access_token_ttl: int = 3600,
         refresh_token_ttl: int = 30 * 24 * 3600,
+        rotate_refresh_tokens: bool = True,
         code_ttl: int = 120,
         audit_callback: Callable[[str, dict[str, Any]], None] | None = None,
         public_url_provider: Callable[[], str | None] | None = None,
@@ -349,6 +350,7 @@ class RemoteAuthManager:
         self._clock = clock or time.time
         self.access_token_ttl = int(access_token_ttl)
         self.refresh_token_ttl = int(refresh_token_ttl)
+        self.rotate_refresh_tokens = bool(rotate_refresh_tokens)
         self.code_ttl = int(code_ttl)
         self._audit_callback = audit_callback
         self._public_url_provider = public_url_provider
@@ -1054,8 +1056,30 @@ class RemoteAuthManager:
                     raise OAuthError("invalid_grant", "refresh token has expired")
                 if record.client_id != client.client_id:
                     raise OAuthError("invalid_grant", "refresh token was issued to another client")
-                self._refresh_tokens.pop(refresh_key, None)
-                tokens = self._issue_tokens_locked(client.client_id, record.scope)
+                if self.rotate_refresh_tokens:
+                    self._refresh_tokens.pop(refresh_key, None)
+                    tokens = self._issue_tokens_locked(client.client_id, record.scope)
+                else:
+                    access_token = secrets.token_urlsafe(32)
+                    access_key = self._sha256_text(access_token)
+                    while access_key in self._access_tokens:
+                        access_token = secrets.token_urlsafe(32)
+                        access_key = self._sha256_text(access_token)
+                    self._access_tokens[access_key] = AccessTokenRecord(
+                        token=access_key,
+                        client_id=client.client_id,
+                        scope=record.scope,
+                        issued_at=now,
+                        expires_at=now + self.access_token_ttl,
+                    )
+                    self._persist_locked()
+                    tokens = {
+                        "access_token": access_token,
+                        "token_type": "Bearer",
+                        "expires_in": self.access_token_ttl,
+                        "refresh_token": refresh_value,
+                        "scope": record.scope,
+                    }
             self._audit(
                 "token_issued",
                 {"client_id": client.client_id, "grant_type": "refresh_token", "scope": record.scope},

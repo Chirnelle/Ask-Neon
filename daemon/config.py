@@ -261,6 +261,8 @@ class AdvisorConfig(BaseModel):
     allow_remote_gemini_claim_control: bool = False
     auto_release_directives: bool = False
     auto_wake_ag_chat: bool = False
+    remote_access_token_ttl_seconds: int = Field(default=30 * 24 * 3600, ge=300, le=365 * 24 * 3600)
+    remote_rotate_refresh_tokens: bool = True
     lean_max_doc_bytes: int = Field(default=102400, ge=1024, le=524288)
     lean_max_image_bytes: int = Field(default=2097152, ge=16384, le=10485760)
     lean_max_doc_lines: int = Field(default=200, ge=10, le=500)
