@@ -747,14 +747,98 @@ class AdvisorLeadManager:
     # ------------------------------------------------------------------
     # Directive queue + facts
     # ------------------------------------------------------------------
+    def _auto_launch_ag_conversation_fallback(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        """Mode B fallback: auto-launch an Antigravity execution conversation via ConversationService."""
+        dir_id = str(row.get("directive_id") or "").strip()
+        if not dir_id:
+            return {"launched": False, "reason": "missing_directive_id"}
+        launched_set = getattr(self, "_auto_launched_directives", None)
+        if not isinstance(launched_set, set):
+            launched_set = set()
+            setattr(self, "_auto_launched_directives", launched_set)
+        if dir_id in launched_set:
+            return {"launched": False, "reason": "already_launched"}
+        ls_addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        csrf = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+        proj = str(os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+        if not ls_addr or not csrf:
+            ls_file = Path.home() / ".ag-advisor" / "ag_ls_runtime.json"
+            if ls_file.is_file():
+                try:
+                    info = json.loads(ls_file.read_text(encoding="utf-8"))
+                    ls_addr = ls_addr or str(info.get("ls_address") or "").strip()
+                    csrf = csrf or str(info.get("csrf_token") or "").strip()
+                    proj = proj or str(info.get("project_id") or "").strip()
+                except Exception:
+                    pass
+        if not ls_addr or not csrf:
+            return {"launched": False, "reason": "ls_credentials_unavailable"}
+        ws_path = str(row.get("workspace_path") or "").strip()
+        obj_short = str(row.get("objective") or "").strip()[:240]
+        prompt_text = (
+            f"拉取并执行指令 {dir_id}（目标工作区：{ws_path}）。\n"
+            f"任务摘要：{obj_short}\n"
+            f"完成后请通过 boss_manager_report 与 advisor_message_op 回报结果给 Gemini。"
+        )
+        req_body: dict[str, Any] = {
+            "title": f"[Gemini-Lead] {dir_id[:16]}",
+            "tags": ["gemini-lead", "auto-dispatch"],
+            "prompt": [{"text": prompt_text}],
+        }
+        if proj and proj != "outside-of-project":
+            req_body["projectId"] = proj
+        try:
+            import urllib.request as _urlreq
+
+            http_req = _urlreq.Request(
+                f"http://{ls_addr}/product.v1.ConversationService/CreateConversation",
+                data=json.dumps(req_body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            with _urlreq.urlopen(http_req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            conv_id = str(((data or {}).get("conversation") or {}).get("id") or "").strip()
+            launched_set.add(dir_id)
+            if conv_id and ws_path:
+                try:
+                    self.enter_lead(str(row.get("advisor_session_id") or ""), conv_id, ws_path)
+                except Exception:
+                    pass
+            return {"launched": True, "conversation_id": conv_id}
+        except Exception as exc:
+            return {"launched": False, "reason": str(exc)[:160]}
+
     def confirm_directive(self, directive_id: str) -> dict[str, Any]:
         row = self.store.confirm_directive(directive_id, paused=self._paused())
         self._notify_directive_ready()
         wake_ok, wake_info = self.wake_hub(str(row["directive_id"]), str(row["workspace_path"]))
+        if not wake_ok and str(row.get("ag_session_id") or "").strip() and str(row.get("workspace_path") or "").strip():
+            # Auto-heal scope/workspace drift once and retry wake_hub
+            try:
+                self.enter_lead(
+                    str(row.get("advisor_session_id") or ""),
+                    str(row.get("ag_session_id") or ""),
+                    str(row.get("workspace_path") or ""),
+                )
+                wake_ok, wake_info = self.wake_hub(str(row["directive_id"]), str(row["workspace_path"]))
+            except Exception:
+                pass
+        auto_wake = bool(getattr(getattr(self.daemon, "config", None), "auto_wake_ag_chat", False))
+        overlay_online = False
+        try:
+            ws_hub = getattr(self.daemon, "ws_hub", None)
+            if ws_hub is not None and callable(getattr(ws_hub, "has_role", None)):
+                overlay_online = bool(ws_hub.has_role("ag_overlay"))
+        except Exception:
+            overlay_online = False
         try:
             publish = getattr(self.daemon, "_overlay_publish", None)
             if callable(publish):
-                auto_wake = bool(getattr(getattr(self.daemon, "config", None), "auto_wake_ag_chat", False))
                 publish(
                     {
                         "type": "directive_released",
@@ -769,11 +853,16 @@ class AdvisorLeadManager:
                 )
         except Exception:
             pass
+        fallback_launch: dict[str, Any] = {"launched": False, "reason": "not_needed"}
+        if auto_wake and (not overlay_online or not wake_ok):
+            fallback_launch = self._auto_launch_ag_conversation_fallback(row)
         return {
             "ok": True,
             "directive": self.store.to_local_directive(row),
             "wake_sent": wake_ok,
             "wake": wake_info,
+            "overlay_online": overlay_online,
+            "auto_launch_fallback": fallback_launch,
         }
 
     def reject_directive(self, directive_id: str, *, reason: str = "") -> dict[str, Any]:

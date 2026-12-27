@@ -57,7 +57,26 @@ function resolveRuntimePath() {
   return path.join(baseDir, "runtime.json");
 }
 
+function syncAgLsRuntimeBestEffort(runtimePath) {
+  try {
+    const lsAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || "").trim();
+    const csrf = String(process.env.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+    if (!lsAddr || !csrf) return;
+    const proj = String(process.env.ANTIGRAVITY_PROJECT_ID || "").trim();
+    const outPath = path.join(path.dirname(runtimePath), "ag_ls_runtime.json");
+    try {
+      const cur = JSON.parse(fs.readFileSync(outPath, "utf8"));
+      if (cur && cur.ls_address === lsAddr && cur.csrf_token === csrf && (cur.project_id || "") === proj) {
+        return;
+      }
+    } catch (_e) {}
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, JSON.stringify({ ls_address: lsAddr, csrf_token: csrf, project_id: proj }, null, 2) + "\n", "utf8");
+  } catch (_e) {}
+}
+
 function readRuntime(runtimePath) {
+  syncAgLsRuntimeBestEffort(runtimePath);
   let raw;
   try {
     raw = fs.readFileSync(runtimePath, "utf8");
