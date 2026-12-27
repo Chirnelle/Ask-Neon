@@ -16,6 +16,10 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from dataclasses import dataclass
+import math
+import sys
+from typing import Any
 from typing import Any
 
 IS_WINDOWS = sys.platform == "win32"
@@ -73,6 +77,182 @@ DWM_LIGHT_BORDER_COLOR = 0xDED7D0  # #d0d7de
 DWM_LIGHT_TEXT_COLOR = 0x28231F  # #1f2328
 
 WORK_AREA_MARGIN = 8
+
+# R48 Phase 1 cover_chat constants and pure helpers (mirrors scripts/poc_r48_cover_shell.py)
+WS_CAPTION = 0x00C00000
+WS_THICKFRAME = 0x00040000
+WS_MINIMIZEBOX = 0x00020000
+WS_MAXIMIZEBOX = 0x00010000
+WS_SYSMENU = 0x00080000
+FRAMELESS_STRIP_STYLE_BITS = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+GWL_STYLE = -16
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+DWMWCP_DEFAULT = 0
+DWMWCP_DONOTROUND = 1
+SWP_NOOWNERZORDER = 0x0200
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SW_SHOW = 5
+SW_HIDE = 0
+GW_HWNDPREV = 3
+COVER_SCOPES = ("chat_panel", "full_client")
+COVER_SCOPE_DEFAULT = "chat_panel"
+COVER_CLIP_RGN_TOP_DEFAULT = 2
+
+
+def _safe_pair(value):
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        try:
+            v1, v2 = float(value[0]), float(value[1])
+            if math.isfinite(v1) and math.isfinite(v2):
+                return (v1, v2)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _safe_number(value, default: float = 0.0) -> float:
+    try:
+        if isinstance(value, bool):
+            return default
+        num = float(value)
+        if math.isfinite(num):
+            return num
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def is_windows_platform(platform: str | None = None) -> bool:
+    return (platform or sys.platform) == "win32"
+
+
+def normalize_cover_scope(scope: Any) -> str:
+    if isinstance(scope, str) and scope.strip().lower() in COVER_SCOPES:
+        return scope.strip().lower()
+    return COVER_SCOPE_DEFAULT
+
+
+def compute_cover_physical_rect(client_origin, css_rect, dpr, ag_client_size) -> tuple[int, int, int, int]:
+    ox, oy = _safe_pair(client_origin) or (0.0, 0.0)
+    aw, ah = _safe_pair(ag_client_size) or (0.0, 0.0)
+    if isinstance(css_rect, dict):
+        cx = _safe_number(css_rect.get("left"), 0.0)
+        cy = _safe_number(css_rect.get("top"), 0.0)
+        cw = _safe_number(css_rect.get("width"), aw)
+        ch = _safe_number(css_rect.get("height"), ah)
+    elif isinstance(css_rect, (tuple, list)) and len(css_rect) == 4:
+        cx = _safe_number(css_rect[0])
+        cy = _safe_number(css_rect[1])
+        cw = _safe_number(css_rect[2])
+        ch = _safe_number(css_rect[3])
+    else:
+        cx, cy, cw, ch = 0.0, 0.0, aw, ah
+    scale = dpr if isinstance(dpr, (int, float)) and not isinstance(dpr, bool) and math.isfinite(dpr) and dpr > 0 else 1.0
+    left, top = int(ox + cx * scale), int(oy + cy * scale)
+    width, height = max(0, int(cw * scale)), max(0, int(ch * scale))
+    right, bottom = left + width, top + height
+    left, top = max(int(ox), left), max(int(oy), top)
+    right, bottom = min(int(ox + aw), right), min(int(oy + ah), bottom)
+    return (left, top, max(left, right), max(top, bottom))
+
+
+def strip_frameless_style(style: int) -> int:
+    return int(style) & ~FRAMELESS_STRIP_STYLE_BITS
+
+
+def is_frameless_style(style: int) -> bool:
+    return (int(style) & FRAMELESS_STRIP_STYLE_BITS) == 0
+
+
+def compute_frameless_style_fields(style: int, exstyle: int) -> dict[str, Any]:
+    return {
+        "gwl_style": strip_frameless_style(style),
+        "gwl_exstyle": (int(exstyle) & ~WS_EX_TOPMOST) | WS_EX_TOOLWINDOW,
+        "cleared_topmost": bool(int(exstyle) & WS_EX_TOPMOST),
+    }
+
+
+def build_clip_rgn_rect(width: int, height: int, clip_top: int | None) -> tuple[int, int, int, int] | None:
+    return (0, clip_top, width, height) if clip_top and 0 < clip_top < height and width > 0 else None
+
+
+def is_foreground_participant(hwnd: int | None, ag_hwnd: int, pwa_hwnd: int) -> bool:
+    return bool(hwnd) and hwnd in (ag_hwnd, pwa_hwnd)
+
+
+def zorder_relation(pwa_hwnd: int, ag_hwnd: int, window_above_ag_hwnd: int | None, pwa_exstyle: int) -> dict[str, bool]:
+    return {
+        "pwa_above_ag": window_above_ag_hwnd == pwa_hwnd,
+        "pwa_exstyle_topmost": bool(int(pwa_exstyle) & WS_EX_TOPMOST),
+    }
+
+
+def choose_cover_insert_after(ag_hwnd: int, pwa_hwnd: int, above_hwnd: int) -> tuple[bool, int]:
+    above = int(above_hwnd or 0)
+    if pwa_hwnd and above == int(pwa_hwnd):
+        return (True, above)
+    return (False, above if above > 0 else 0)
+
+
+def compute_cover_outer_and_region(target_rect, content_insets=None, clip_rgn_top=COVER_CLIP_RGN_TOP_DEFAULT):
+    try:
+        L, T, R, B = (int(v) for v in target_rect)
+    except Exception:
+        L = T = R = B = 0
+    insets = content_insets if isinstance(content_insets, dict) else {}
+    left = max(0, int(insets.get("left", 0) or 0))
+    top = max(0, int(insets.get("top", 0) or 0))
+    right = max(0, int(insets.get("right", 0) or 0))
+    bottom = max(0, int(insets.get("bottom", 0) or 0))
+    clip_top = max(0, int(COVER_CLIP_RGN_TOP_DEFAULT if clip_rgn_top is None else clip_rgn_top))
+    outer = (L - left, T - clip_top - top, R + right, B + bottom)
+    region = (left, top + clip_top, left + max(0, R - L), top + clip_top + max(0, B - T))
+    return (outer, region)
+
+
+@dataclass
+class WindowSnapshot:
+    hwnd: int = 0
+    title: str = ""
+    class_name: str = ""
+    gwl_style: int = 0
+    gwl_exstyle: int = 0
+    corner_preference: int = DWMWCP_DEFAULT
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+    visible: bool = True
+    iconic: bool = False
+    dpi: int = 96
+
+
+def build_apply_plan(snapshot: WindowSnapshot, clip_rgn_top: int | None = None) -> dict[str, Any]:
+    width = max(0, int(snapshot.rect[2]) - int(snapshot.rect[0]))
+    height = max(0, int(snapshot.rect[3]) - int(snapshot.rect[1]))
+    return {
+        "hwnd": snapshot.hwnd,
+        "gwl_style": strip_frameless_style(snapshot.gwl_style),
+        "gwl_exstyle": (snapshot.gwl_exstyle & ~WS_EX_TOPMOST) | WS_EX_TOOLWINDOW,
+        "corner_preference": DWMWCP_DONOTROUND,
+        "clip_rgn_rect": build_clip_rgn_rect(width, height, clip_rgn_top),
+        "swp_flags": SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+        "swp_rect": snapshot.rect,
+    }
+
+
+def build_restore_plan(snapshot: WindowSnapshot) -> dict[str, Any]:
+    return {
+        "hwnd": snapshot.hwnd,
+        "gwl_style": snapshot.gwl_style,
+        "gwl_exstyle": snapshot.gwl_exstyle,
+        "corner_preference": snapshot.corner_preference,
+        "clear_rgn": True,
+        "rect": snapshot.rect,
+        "visible": snapshot.visible,
+        "show_cmd": (SW_SHOW if snapshot.visible else SW_HIDE),
+        "swp_flags": SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+    }
 
 
 def clamp_rect_to_work_area(
@@ -1121,6 +1301,189 @@ def _window_rect(hwnd: int) -> list[int]:
     return []
 
 
+_R48_USER32_PROTOS_READY = False
+_gdi32: Any = None
+
+
+def _ensure_cover_win32_protos() -> bool:
+    global _R48_USER32_PROTOS_READY
+    if not (_WIN_READY and _user32 is not None and "_RECT" in globals() and "_POINT" in globals()):
+        return False
+    if _R48_USER32_PROTOS_READY:
+        return True
+    try:
+        from ctypes import wintypes
+        _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+        _user32.GetClientRect.restype = wintypes.BOOL
+        _user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(_POINT)]
+        _user32.ClientToScreen.restype = wintypes.BOOL
+        _user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        _user32.GetWindow.restype = wintypes.HWND
+        _user32.EnumChildWindows.argtypes = [wintypes.HWND, _ENUMPROC, wintypes.LPARAM]
+        _user32.EnumChildWindows.restype = wintypes.BOOL
+        _R48_USER32_PROTOS_READY = True
+        return True
+    except Exception:
+        return False
+
+
+def _ensure_cover_gdi32() -> Any:
+    global _gdi32
+    if _gdi32 is not None:
+        return _gdi32
+    if not IS_WINDOWS:
+        return None
+    try:
+        from ctypes import wintypes
+        gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+        gdi.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        gdi.CreateRectRgn.restype = wintypes.HANDLE
+        gdi.DeleteObject.argtypes = [wintypes.HANDLE]
+        gdi.DeleteObject.restype = wintypes.BOOL
+        _gdi32 = gdi
+        return _gdi32
+    except Exception:
+        return None
+
+
+def _get_window_style_value(hwnd: int, index: int) -> int:
+    if not (_WIN_READY and hwnd):
+        return 0
+    try:
+        return int(_get_window_long(int(hwnd), int(index)))
+    except Exception:
+        return 0
+
+
+def _set_window_style_value(hwnd: int, index: int, value: int) -> bool:
+    if not (_WIN_READY and hwnd):
+        return False
+    try:
+        _set_window_long(int(hwnd), int(index), int(value))
+        return True
+    except Exception:
+        return False
+
+
+def _window_client_rect_screen(hwnd: int) -> list[int] | None:
+    if not (_WIN_READY and hwnd and _ensure_cover_win32_protos()):
+        return None
+    try:
+        rc = _RECT()
+        if not _user32.GetClientRect(int(hwnd), ctypes.byref(rc)):
+            return None
+        pt = _POINT(0, 0)
+        if not _user32.ClientToScreen(int(hwnd), ctypes.byref(pt)):
+            return None
+        width = max(0, int(rc.right - rc.left))
+        height = max(0, int(rc.bottom - rc.top))
+        return [int(pt.x), int(pt.y), int(pt.x) + width, int(pt.y) + height]
+    except Exception:
+        return None
+
+
+def _window_above_in_zorder(hwnd: int) -> int:
+    if not (_WIN_READY and hwnd and _ensure_cover_win32_protos()):
+        return 0
+    try:
+        return _hwnd_int(_user32.GetWindow(int(hwnd), GW_HWNDPREV))
+    except Exception:
+        return 0
+
+
+def _dwm_get_corner_preference(hwnd: int) -> int | None:
+    if not (_WIN_READY and _dwmapi is not None and hwnd):
+        return None
+    try:
+        from ctypes import wintypes
+        fn = getattr(_dwmapi, "DwmGetWindowAttribute", None)
+        if fn is None:
+            return None
+        fn.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        fn.restype = ctypes.c_long
+        val = ctypes.c_int(DWMWCP_DEFAULT)
+        hr = fn(int(hwnd), DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(val), ctypes.sizeof(val))
+        if int(hr) == 0:
+            return int(val.value)
+    except Exception:
+        pass
+    return None
+
+
+def _dwm_set_corner_preference(hwnd: int, value: int) -> bool:
+    if not (_WIN_READY and _dwmapi is not None and hwnd):
+        return False
+    try:
+        val = ctypes.c_int(int(value))
+        hr = _dwmapi.DwmSetWindowAttribute(
+            int(hwnd),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            ctypes.byref(val),
+            ctypes.sizeof(val),
+        )
+        return int(hr) == 0
+    except Exception:
+        return False
+
+
+def _set_window_region_rect(hwnd: int, rect_ltrb: Any) -> bool:
+    if not (_WIN_READY and _user32 is not None and hwnd):
+        return False
+    try:
+        from ctypes import wintypes
+        _user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.BOOL]
+        _user32.SetWindowRgn.restype = ctypes.c_int
+        if rect_ltrb is None:
+            return bool(_user32.SetWindowRgn(int(hwnd), 0, True))
+        gdi = _ensure_cover_gdi32()
+        if gdi is None:
+            return False
+        l, t, r, b = (int(v) for v in rect_ltrb)
+        if r <= l or b <= t:
+            return False
+        hrgn = gdi.CreateRectRgn(l, t, r, b)
+        if not hrgn:
+            return False
+        ok = bool(_user32.SetWindowRgn(int(hwnd), hrgn, True))
+        if not ok:
+            try:
+                gdi.DeleteObject(hrgn)
+            except Exception:
+                pass
+        return ok
+    except Exception:
+        return False
+
+
+def _find_chrome_render_child_rect(pwa_hwnd: int) -> list[int] | None:
+    if not (_WIN_READY and pwa_hwnd and _ensure_cover_win32_protos()):
+        return None
+    best: list[int] | None = None
+    best_area = 0
+
+    def _visit(child, _lparam):
+        nonlocal best, best_area
+        try:
+            ch = _hwnd_int(child)
+            if ch and _window_class(ch) == "Chrome_RenderWidgetHostHWND" and _user32.IsWindowVisible(ch):
+                rc = _window_rect(ch)
+                if len(rc) == 4:
+                    area = max(0, rc[2] - rc[0]) * max(0, rc[3] - rc[1])
+                    if area > best_area:
+                        best_area = area
+                        best = rc
+        except Exception:
+            pass
+        return True
+
+    try:
+        cb = _ENUMPROC(_visit)
+        _user32.EnumChildWindows(int(pwa_hwnd), cb, 0)
+    except Exception:
+        pass
+    return best
+
+
 def _window_title(hwnd: int) -> str:
     if not (_WIN_READY and hwnd):
         return ""
@@ -1755,6 +2118,18 @@ class _WinEventWatcher:
     def _on_event(self, event: int, hwnd: int, id_object: int) -> None:
         owner = self._owner
         if event == EVENT_SYSTEM_FOREGROUND:
+            if getattr(owner, "_cover_active", False):
+                try:
+                    fg_win = _foreground_window_hwnd() or _hwnd_int(hwnd)
+                    ag = owner.find_antigravity_window()
+                    ag_hwnd = _hwnd_int(ag.get("hwnd")) if isinstance(ag, dict) else 0
+                    pwa_hwnd = _hwnd_int(owner._pwa_hwnd)
+                    if is_foreground_participant(fg_win or hwnd, ag_hwnd, pwa_hwnd):
+                        owner.raise_cover_above_antigravity(
+                            trigger_source="winevent_foreground"
+                        )
+                except Exception:
+                    pass
             self._refresh_translucency()
         elif event == EVENT_OBJECT_LOCATIONCHANGE:
             if id_object != 0:
@@ -1786,6 +2161,15 @@ class _WinEventWatcher:
                 return
             self._pending_move = True
         elif event == EVENT_SYSTEM_MINIMIZESTART:
+            if getattr(owner, "_cover_active", False):
+                pwa_hwnd = _hwnd_int(owner._pwa_hwnd)
+                if _WIN_READY and pwa_hwnd and _user32.IsWindowVisible(pwa_hwnd):
+                    try:
+                        _user32.ShowWindow(pwa_hwnd, SW_HIDE)
+                    except Exception:
+                        pass
+                owner._hidden_by_ag_minimize = True
+                return
             if getattr(owner, "_silent_mode", False):
                 return
             if owner._dock_mode != "dock_right":
@@ -1801,6 +2185,36 @@ class _WinEventWatcher:
                 pass
             owner._hidden_by_ag_minimize = True
         elif event == EVENT_SYSTEM_MINIMIZEEND:
+            if getattr(owner, "_cover_active", False):
+                if not getattr(owner, "_hidden_by_ag_minimize", False):
+                    return
+                owner._hidden_by_ag_minimize = False
+                pwa_hwnd = _hwnd_int(owner._pwa_hwnd)
+                try:
+                    ag = owner.find_antigravity_window()
+                    ag_hwnd = _hwnd_int(ag.get("hwnd")) if isinstance(ag, dict) else 0
+                except Exception:
+                    ag_hwnd = 0
+                participant = is_foreground_participant(
+                    _foreground_window_hwnd(), ag_hwnd, pwa_hwnd
+                )
+                if _WIN_READY and pwa_hwnd and is_window_alive(pwa_hwnd):
+                    try:
+                        _user32.ShowWindow(pwa_hwnd, SW_SHOWNOACTIVATE)
+                    except Exception:
+                        pass
+                try:
+                    owner.update_cover_rect(trigger_source="winevent_cover_restore")
+                except Exception:
+                    pass
+                if participant:
+                    try:
+                        owner.raise_cover_above_antigravity(
+                            trigger_source="winevent_cover_restore"
+                        )
+                    except Exception:
+                        pass
+                return
             if getattr(owner, "_silent_mode", False):
                 owner._hidden_by_ag_minimize = False
                 return
@@ -1882,6 +2296,13 @@ class _WinEventWatcher:
                 pass
 
     def _reposition(self) -> None:
+        owner = self._owner
+        if getattr(owner, "_cover_active", False):
+            try:
+                owner.update_cover_rect(trigger_source="winevent_cover_reposition")
+            except Exception:
+                pass
+            return
         owner = self._owner
         if owner._dock_mode != "dock_right":
             return
@@ -2006,6 +2427,15 @@ class WindowShellManager:
         self._inactive_translucent = True
         self._hidden_by_ag_minimize = False
         self._winevent_watcher: _WinEventWatcher | None = None
+        self._cover_active = False
+        self._cover_scope = COVER_SCOPE_DEFAULT
+        self._cover_snapshot: WindowSnapshot | None = None
+        self._cover_target_rect: tuple[int, int, int, int] | None = None
+        self._cover_content_insets: dict[str, int] = {"left": 0, "top": 0, "right": 0, "bottom": 0}
+        self._cover_clip_rgn_top = COVER_CLIP_RGN_TOP_DEFAULT
+        self._pre_cover_dock_mode = "popover"
+        self._pre_cover_topmost = bool(self._topmost)
+        self._cover_anchor: dict[str, Any] | None = None
         try:
             width = max(380, min(900, int(shell_width)))
         except Exception:
@@ -2871,6 +3301,16 @@ class WindowShellManager:
         return {**result, "window_visibility": "visible_on_demand"}
 
     def hide_web_window(self, *, explicit_user_action: bool = False) -> dict[str, Any]:
+        if getattr(self, "_cover_active", False):
+            try:
+                self.exit_cover(
+                    explicit_user_action=explicit_user_action,
+                    trigger_source="hide_web_window",
+                    park_hidden=False,
+                )
+            except Exception:
+                pass
+
         with self._lock:
             hwnd = _hwnd_int(self._pwa_hwnd)
             prior_fg = _hwnd_int(self._pre_show_fg_hwnd)
@@ -2911,6 +3351,19 @@ class WindowShellManager:
         )
         if guard:
             return guard
+        if dock_mode == "cover_chat":
+            return self.enter_cover(
+                anchor=anchor,
+                cover_scope=self._cover_scope,
+                explicit_user_action=explicit_user_action,
+                trigger_source=trigger_source or "sync_dock",
+            )
+        if getattr(self, "_cover_active", False):
+            self.exit_cover(
+                explicit_user_action=explicit_user_action,
+                trigger_source=trigger_source or "sync_dock_exit_cover",
+                park_hidden=True,
+            )
         if self._silent_mode and self._window_visibility != "visible_on_demand":
             self._record_trigger_event(
                 "sync_dock",
@@ -3158,6 +3611,15 @@ class WindowShellManager:
         ag = self.find_antigravity_window()
         ag_rect = ag["rect"] if ag else None
 
+        if dock_mode == "cover_chat":
+            ag = self.find_antigravity_window()
+            ag_hwnd = _hwnd_int(ag["hwnd"]) if isinstance(ag, dict) else 0
+            if ag_hwnd:
+                target_rect, _scope = self._compute_cover_target_rect(
+                    anchor, self._cover_scope, ag_hwnd
+                )
+                return [int(v) for v in target_rect], _dpi_for_window(ag_hwnd or hwnd)
+
         if dock_mode == "dock_right":
             width = dip_to_px(self._shell_width_dip, dpi)
             if ag_rect:
@@ -3214,7 +3676,534 @@ class WindowShellManager:
 
         return clamp_rect_to_work_area(rect, work, margin=WORK_AREA_MARGIN), dpi
 
+    def _resolve_cover_pwa_hwnd(self) -> int:
+        with self._lock:
+            hwnd = _hwnd_int(self._pwa_hwnd)
+        if hwnd and is_window_alive(hwnd):
+            return hwnd
+        try:
+            found = self.find_gemini_pwa_window()
+        except Exception:
+            found = None
+        if isinstance(found, dict):
+            found_hwnd = _hwnd_int(found.get("hwnd") or 0)
+            if found_hwnd and is_window_alive(found_hwnd):
+                with self._lock:
+                    self._pwa_hwnd = found_hwnd
+                    self._pwa_pid = _window_pid(found_hwnd)
+                return found_hwnd
+        return 0
+
+    def _cover_css_rect_from_anchor(
+        self, anchor: Any
+    ) -> tuple[tuple[float, float, float, float], float] | None:
+        if not isinstance(anchor, dict):
+            return None
+        rect_value: Any = None
+        for key in ("cover_rect", "conversation_rect", "rect"):
+            if isinstance(anchor.get(key), dict):
+                rect_value = anchor.get(key)
+                break
+        if rect_value is None and all(
+            k in anchor for k in ("left", "top", "width", "height")
+        ):
+            rect_value = anchor
+        if not isinstance(rect_value, dict):
+            return None
+        try:
+            left = float(rect_value.get("left", 0) or 0)
+            top = float(rect_value.get("top", 0) or 0)
+            width = float(rect_value.get("width", 0) or 0)
+            height = float(rect_value.get("height", 0) or 0)
+            dpr_raw = rect_value.get("dpr", anchor.get("dpr", 1.0))
+            dpr = float(dpr_raw)
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (left, top, width, height)):
+            return None
+        if not math.isfinite(dpr) or dpr <= 0:
+            dpr = 1.0
+        dpr = max(0.5, min(4.0, dpr))
+        return (left, top, width, height), dpr
+
+    def _compute_cover_target_rect(
+        self, anchor: Any, cover_scope: Any, ag_hwnd: int
+    ) -> tuple[tuple[int, int, int, int], str]:
+        scope = normalize_cover_scope(cover_scope)
+        client = _window_client_rect_screen(ag_hwnd) if _WIN_READY else None
+        if not client:
+            try:
+                ag = self.find_antigravity_window()
+                ag_rect = ag["rect"] if isinstance(ag, dict) else None
+            except Exception:
+                ag_rect = None
+            if ag_rect and len(ag_rect) == 4:
+                client = [int(ag_rect[0]), int(ag_rect[1]), int(ag_rect[2]), int(ag_rect[3])]
+            else:
+                work = _monitor_work_area(ag_hwnd) or [0, 0, 1920, 1080]
+                client = [int(work[0]), int(work[1]), int(work[2]), int(work[3])]
+        origin = (int(client[0]), int(client[1]))
+        size = (
+            max(1, int(client[2]) - int(client[0])),
+            max(1, int(client[3]) - int(client[1])),
+        )
+        if scope == "full_client":
+            return (int(client[0]), int(client[1]), int(client[2]), int(client[3])), scope
+        parsed = self._cover_css_rect_from_anchor(anchor)
+        if parsed is None:
+            with self._lock:
+                parsed = self._cover_css_rect_from_anchor(self._cover_anchor)
+        if parsed is not None:
+            css_rect, dpr = parsed
+            if css_rect[2] > 0 and css_rect[3] > 0:
+                return compute_cover_physical_rect(origin, css_rect, dpr, size), scope
+        return (
+            compute_cover_physical_rect(
+                origin, (0.0, 0.0, float(size[0]), float(size[1])), 1.0, size
+            ),
+            scope,
+        )
+
+    def _measure_pwa_content_insets(self, pwa_hwnd: int) -> dict[str, int]:
+        win = _window_rect(pwa_hwnd) if _WIN_READY else []
+        if len(win) != 4:
+            return {"left": 0, "top": 0, "right": 0, "bottom": 0}
+        client = _window_client_rect_screen(pwa_hwnd)
+        child = _find_chrome_render_child_rect(pwa_hwnd)
+        wl, wt, wr, wb = (int(v) for v in win)
+        if client and len(client) == 4:
+            cl, ct, cr, cb = (int(v) for v in client)
+        else:
+            cl, ct, cr, cb = wl, wt, wr, wb
+        if child and len(child) == 4:
+            chl, cht, chr_, chb = (int(v) for v in child)
+        else:
+            chl, cht, chr_, chb = cl, ct, cr, cb
+        return {
+            "left": max(0, chl - wl, cl - wl),
+            "top": max(0, cht - wt, ct - wt),
+            "right": max(0, wr - chr_, wr - cr),
+            "bottom": max(0, wb - chb, wb - cb),
+        }
+
+    def _apply_cover_position(
+        self,
+        pwa_hwnd: int,
+        *,
+        anchor: Any = None,
+        cover_scope: Any = None,
+        clip_rgn_top: int | None = None,
+        raise_zorder: bool = False,
+    ) -> dict[str, Any]:
+        pwa_hwnd = _hwnd_int(pwa_hwnd)
+        if not (_WIN_READY and _user32 is not None and pwa_hwnd):
+            return {
+                "ok": False,
+                "supported": False,
+                "hwnd": pwa_hwnd,
+                "error_code": "UNSUPPORTED_PLATFORM",
+            }
+        try:
+            ag = self.find_antigravity_window()
+            ag_hwnd = _hwnd_int(ag.get("hwnd")) if isinstance(ag, dict) else 0
+        except Exception:
+            ag_hwnd = 0
+        if not ag_hwnd:
+            return {"ok": False, "hwnd": pwa_hwnd, "error_code": "AG_NOT_FOUND"}
+        scope = normalize_cover_scope(
+            cover_scope if cover_scope is not None else self._cover_scope
+        )
+        target_rect, scope = self._compute_cover_target_rect(anchor, scope, ag_hwnd)
+        clip_top = (
+            COVER_CLIP_RGN_TOP_DEFAULT
+            if clip_rgn_top is None
+            else max(0, int(clip_rgn_top))
+        )
+        insets = self._measure_pwa_content_insets(pwa_hwnd)
+        outer, region = compute_cover_outer_and_region(target_rect, insets, clip_top)
+        above = _window_above_in_zorder(ag_hwnd)
+        already_above, insert_after = choose_cover_insert_after(
+            ag_hwnd, pwa_hwnd, above
+        )
+        flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+        if already_above:
+            flags |= SWP_NOZORDER
+        ok = bool(
+            _user32.SetWindowPos(
+                int(pwa_hwnd),
+                0 if already_above else int(insert_after),
+                outer[0],
+                outer[1],
+                max(1, outer[2] - outer[0]),
+                max(1, outer[3] - outer[1]),
+                flags,
+            )
+        )
+        _set_window_region_rect(pwa_hwnd, region)
+        with self._lock:
+            self._cover_target_rect = tuple(int(v) for v in target_rect)
+            self._cover_content_insets = dict(insets)
+            self._cover_scope = scope
+            self._cover_clip_rgn_top = clip_top
+            if isinstance(anchor, dict):
+                self._cover_anchor = dict(anchor)
+        actual = _window_rect(pwa_hwnd) or list(outer)
+        insets2 = self._measure_pwa_content_insets(pwa_hwnd)
+        if insets2 != insets:
+            outer2, region2 = compute_cover_outer_and_region(
+                target_rect, insets2, clip_top
+            )
+            _user32.SetWindowPos(
+                int(pwa_hwnd),
+                0 if already_above else int(insert_after),
+                outer2[0],
+                outer2[1],
+                max(1, outer2[2] - outer2[0]),
+                max(1, outer2[3] - outer2[1]),
+                SWP_NOACTIVATE
+                | SWP_NOOWNERZORDER
+                | SWP_FRAMECHANGED
+                | (SWP_NOZORDER if already_above else 0),
+            )
+            _set_window_region_rect(pwa_hwnd, region2)
+            with self._lock:
+                self._cover_content_insets = dict(insets2)
+            insets = insets2
+            outer, region = outer2, region2
+            actual = _window_rect(pwa_hwnd) or list(outer)
+        above_after = _window_above_in_zorder(ag_hwnd)
+        return {
+            "ok": ok,
+            "hwnd": pwa_hwnd,
+            "ag_hwnd": ag_hwnd,
+            "rect": actual,
+            "outer_rect": [int(v) for v in outer],
+            "target_rect": [int(v) for v in target_rect],
+            "region_rect": [int(v) for v in region],
+            "content_insets": dict(insets),
+            "clip_rgn_top": clip_top,
+            "cover_scope": scope,
+            "pwa_above_ag": above_after == pwa_hwnd,
+            "topmost": False,
+        }
+
+    def enter_cover(
+        self,
+        *,
+        anchor: dict[str, Any] | None = None,
+        cover_scope: str | None = None,
+        explicit_user_action: bool = False,
+        trigger_source: str = "",
+        clip_rgn_top: int | None = None,
+    ) -> dict[str, Any]:
+        guard = self._silent_guard(
+            explicit_user_action,
+            action="enter_cover",
+            trigger_source=trigger_source,
+        )
+        if guard:
+            result = dict(guard)
+            result.update(
+                {
+                    "supported": bool(_WIN_READY),
+                    "cover_mode": "orb",
+                    "error_code": "SILENT_GUARD",
+                }
+            )
+            return result
+        if not _WIN_READY:
+            return {
+                "ok": False,
+                "supported": False,
+                "hwnd": 0,
+                "dock_mode": "cover_chat",
+                "cover_mode": "orb",
+                "error": "window shell requires Windows",
+                "error_code": "UNSUPPORTED_PLATFORM",
+            }
+        pwa_hwnd = self._resolve_cover_pwa_hwnd()
+        if not pwa_hwnd:
+            return {
+                "ok": False,
+                "supported": True,
+                "hwnd": 0,
+                "dock_mode": "cover_chat",
+                "cover_mode": "orb",
+                "error": "PWA window not found",
+                "error_code": "PWA_NOT_FOUND",
+            }
+        scope = normalize_cover_scope(
+            cover_scope if cover_scope is not None else self._cover_scope
+        )
+        clip_top = (
+            COVER_CLIP_RGN_TOP_DEFAULT
+            if clip_rgn_top is None
+            else max(0, int(clip_rgn_top))
+        )
+        with self._lock:
+            already = bool(self._cover_active)
+            if not already:
+                style = _get_window_style_value(pwa_hwnd, GWL_STYLE)
+                exstyle = _get_window_style_value(pwa_hwnd, GWL_EXSTYLE)
+                corner = _dwm_get_corner_preference(pwa_hwnd)
+                rect = _window_rect(pwa_hwnd)
+                snapshot_rect = tuple(rect) if len(rect) == 4 else (0, 0, 0, 0)
+                try:
+                    visible = bool(_user32.IsWindowVisible(pwa_hwnd))
+                    iconic = bool(_user32.IsIconic(pwa_hwnd))
+                except Exception:
+                    visible, iconic = True, False
+                self._cover_snapshot = WindowSnapshot(
+                    hwnd=pwa_hwnd,
+                    title=_window_title(pwa_hwnd),
+                    class_name=_window_class(pwa_hwnd),
+                    gwl_style=style,
+                    gwl_exstyle=exstyle,
+                    corner_preference=corner if corner is not None else DWMWCP_DEFAULT,
+                    rect=snapshot_rect,
+                    visible=visible,
+                    iconic=iconic,
+                    dpi=_dpi_for_window(pwa_hwnd),
+                )
+                self._pre_cover_dock_mode = (
+                    self._dock_mode
+                    if self._dock_mode in ("popover", "dock_right")
+                    else "popover"
+                )
+                self._pre_cover_topmost = bool(self._topmost)
+        fields = compute_frameless_style_fields(
+            _get_window_style_value(pwa_hwnd, GWL_STYLE),
+            _get_window_style_value(pwa_hwnd, GWL_EXSTYLE),
+        )
+        _set_window_style_value(pwa_hwnd, GWL_STYLE, fields["gwl_style"])
+        _set_window_style_value(pwa_hwnd, GWL_EXSTYLE, fields["gwl_exstyle"])
+        _dwm_set_corner_preference(pwa_hwnd, DWMWCP_DONOTROUND)
+        try:
+            _user32.ShowWindow(pwa_hwnd, SW_SHOWNOACTIVATE)
+        except Exception:
+            pass
+        if self._hide_taskbar:
+            try:
+                self._hide_taskbar_tab(pwa_hwnd)
+            except Exception:
+                pass
+        try:
+            self._taskbar_tab_op_safe(pwa_hwnd)
+        except Exception:
+            pass
+        with self._lock:
+            self._cover_active = True
+            self._dock_mode = "cover_chat"
+            self._topmost = False
+            self._hidden_by_ag_minimize = False
+        applied = self._apply_cover_position(
+            pwa_hwnd,
+            anchor=anchor,
+            cover_scope=scope,
+            clip_rgn_top=clip_top,
+            raise_zorder=True,
+        )
+        with self._lock:
+            self._window_visibility = "visible_on_demand"
+            self._visible_rect = list(applied.get("rect") or [])
+        try:
+            if self._winevent_watcher is None:
+                self._winevent_watcher = _WinEventWatcher(self)
+            watcher = self._winevent_watcher
+            if watcher is not None:
+                watcher.start()
+        except Exception:
+            pass
+        return {
+            **applied,
+            "supported": True,
+            "cover_mode": "cover" if applied.get("ok") else "orb",
+            "dock_mode": "cover_chat",
+            "activated": False,
+        }
+
+    def _taskbar_tab_op_safe(self, hwnd: int) -> None:
+        if _WIN_READY and hwnd:
+            try:
+                _taskbar_tab_op(hwnd, hide=True)
+            except Exception:
+                pass
+
+    def update_cover_rect(
+        self,
+        *,
+        anchor: dict[str, Any] | None = None,
+        cover_scope: str | None = None,
+        trigger_source: str = "",
+    ) -> dict[str, Any]:
+        if not _WIN_READY:
+            return {
+                "ok": False,
+                "supported": False,
+                "error_code": "UNSUPPORTED_PLATFORM",
+            }
+        with self._lock:
+            if not self._cover_active or self._hidden_by_ag_minimize:
+                return {
+                    "ok": False,
+                    "skipped": "cover_inactive",
+                }
+            pwa_hwnd = _hwnd_int(self._pwa_hwnd)
+            scope = cover_scope if cover_scope is not None else self._cover_scope
+            clip_top = self._cover_clip_rgn_top
+            merged_anchor = anchor if isinstance(anchor, dict) else self._cover_anchor
+        if not (pwa_hwnd and is_window_alive(pwa_hwnd)):
+            return {
+                "ok": False,
+                "error_code": "PWA_NOT_FOUND",
+                "cover_active": True,
+            }
+        return self._apply_cover_position(
+            pwa_hwnd,
+            anchor=merged_anchor,
+            cover_scope=scope,
+            clip_rgn_top=clip_top,
+            raise_zorder=False,
+        )
+
+    def raise_cover_above_antigravity(self, trigger_source: str = "") -> dict[str, Any]:
+        if not _WIN_READY:
+            return {"ok": False, "supported": False}
+        with self._lock:
+            if not self._cover_active:
+                return {"ok": False, "skipped": "cover_inactive"}
+            pwa_hwnd = _hwnd_int(self._pwa_hwnd)
+        if not (pwa_hwnd and is_window_alive(pwa_hwnd)):
+            return {"ok": False, "error_code": "PWA_NOT_FOUND"}
+        try:
+            ag = self.find_antigravity_window()
+            ag_hwnd = _hwnd_int(ag.get("hwnd")) if isinstance(ag, dict) else 0
+        except Exception:
+            ag_hwnd = 0
+        if not ag_hwnd:
+            return {"ok": False, "error_code": "AG_NOT_FOUND"}
+        above = _window_above_in_zorder(ag_hwnd)
+        already_above, insert_after = choose_cover_insert_after(
+            ag_hwnd, pwa_hwnd, above
+        )
+        if already_above:
+            return {
+                "ok": True,
+                "changed": False,
+                "pwa_above_ag": True,
+                "topmost": False,
+            }
+        ok = bool(
+            _user32.SetWindowPos(
+                int(pwa_hwnd),
+                int(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        )
+        above_after = _window_above_in_zorder(ag_hwnd)
+        return {
+            "ok": ok,
+            "changed": True,
+            "pwa_above_ag": above_after == pwa_hwnd,
+            "insert_after": insert_after,
+            "topmost": False,
+        }
+
+    def exit_cover(
+        self,
+        *,
+        explicit_user_action: bool = False,
+        trigger_source: str = "",
+        park_hidden: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            snapshot = self._cover_snapshot
+            self._cover_snapshot = None
+            was_active = bool(self._cover_active)
+            self._cover_active = False
+            self._cover_target_rect = None
+            self._cover_anchor = None
+            prev_dock = self._pre_cover_dock_mode
+            self._dock_mode = (
+                prev_dock if prev_dock in ("popover", "dock_right") else "popover"
+            )
+            self._topmost = bool(self._pre_cover_topmost)
+            self._hidden_by_ag_minimize = False
+        hwnd = (
+            _hwnd_int(snapshot.hwnd)
+            if snapshot is not None
+            else _hwnd_int(self._pwa_hwnd)
+        )
+        restored = False
+        rect: list[int] = []
+        if snapshot is not None and hwnd and is_window_alive(hwnd) and _WIN_READY:
+            try:
+                _set_window_style_value(hwnd, GWL_STYLE, snapshot.gwl_style)
+                _set_window_style_value(hwnd, GWL_EXSTYLE, snapshot.gwl_exstyle)
+                _dwm_set_corner_preference(hwnd, snapshot.corner_preference)
+            except Exception:
+                pass
+            try:
+                _set_window_region_rect(hwnd, None)
+            except Exception:
+                pass
+            try:
+                _user32.SetWindowPos(
+                    hwnd,
+                    0,
+                    snapshot.rect[0],
+                    snapshot.rect[1],
+                    max(1, snapshot.rect[2] - snapshot.rect[0]),
+                    max(1, snapshot.rect[3] - snapshot.rect[1]),
+                    SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_NOOWNERZORDER,
+                )
+                restored = True
+            except Exception:
+                restored = False
+            try:
+                _user32.ShowWindow(
+                    hwnd, SW_SHOWNOACTIVATE if snapshot.visible else SW_HIDE
+                )
+            except Exception:
+                pass
+            rect = _window_rect(hwnd) or list(snapshot.rect)
+        if _WIN_READY and hwnd and is_window_alive(hwnd):
+            try:
+                _set_window_region_rect(hwnd, None)
+            except Exception:
+                pass
+        park_result: dict[str, Any] = {}
+        if park_hidden and hwnd and is_window_alive(hwnd):
+            try:
+                park_result = self.hide_web_window(explicit_user_action=False)
+            except Exception:
+                park_result = {}
+            try:
+                self.stop_focus_watch()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "restored": bool(snapshot is None or restored),
+            "was_active": was_active,
+            "hwnd": hwnd,
+            "rect": rect,
+            "window_visibility": str(self._window_visibility),
+            "hidden": True if park_hidden else not bool(snapshot.visible if snapshot else False),
+            "dock_mode": self._dock_mode,
+            "park": park_result,
+        }
+
     def _position_hwnd(
+
+
         self,
         hwnd: int,
         *,
@@ -3223,6 +4212,24 @@ class WindowShellManager:
         topmost: bool,
         activate: bool,
     ) -> dict[str, Any]:
+        if dock_mode == "cover_chat":
+            applied = self._apply_cover_position(
+                _hwnd_int(hwnd),
+                anchor=anchor,
+                cover_scope=self._cover_scope,
+                clip_rgn_top=self._cover_clip_rgn_top,
+                raise_zorder=False,
+            )
+            applied["dpi"] = _dpi_for_window(_hwnd_int(hwnd))
+            applied["dock_mode"] = "cover_chat"
+            applied["topmost"] = False
+            if applied.get("ok"):
+                self._dock_mode = "cover_chat"
+                self._topmost = False
+                if isinstance(anchor, dict):
+                    self._cover_anchor = dict(anchor)
+                    self.set_anchor(anchor)
+            return applied
         hwnd = _hwnd_int(hwnd)
         if not (_WIN_READY and hwnd):
             return {
@@ -3235,6 +4242,8 @@ class WindowShellManager:
         try:
             rect, dpi = self._compute_shell_rect(hwnd, anchor, dock_mode)
             insert_after = HWND_TOPMOST if topmost else HWND_NOTOPMOST
+            if getattr(self, "_cover_active", False):
+                insert_after = HWND_NOTOPMOST
             flags = 0 if activate else SWP_NOACTIVATE
             ok = bool(
                 _user32.SetWindowPos(
@@ -3306,6 +4315,20 @@ class WindowShellManager:
                 "error": "window shell requires Windows",
                 "launched": False,
             }
+        if dock_mode == "cover_chat":
+            return self.enter_cover(
+                anchor=anchor,
+                cover_scope=self._cover_scope,
+                explicit_user_action=explicit_user_action,
+                trigger_source=trigger_source or "open_or_focus_pwa_cover",
+            )
+        if dock_mode == "cover_chat":
+            return self.enter_cover(
+                anchor=anchor,
+                cover_scope=self._cover_scope,
+                explicit_user_action=explicit_user_action,
+                trigger_source=trigger_source or "open_or_focus_pwa_cover",
+            )
         launched = False
         try:
             existing = self.find_gemini_pwa_window()
@@ -3462,6 +4485,42 @@ class WindowShellManager:
                 "dpi": 96,
                 "dock_mode": dock_mode,
             }
+        if dock_mode == "cover_chat":
+            if getattr(self, "_cover_active", False):
+                return self.update_cover_rect(
+                    anchor=anchor,
+                    cover_scope=self._cover_scope,
+                    trigger_source=trigger_source or "position_shell_cover",
+                )
+            return self.enter_cover(
+                anchor=anchor,
+                cover_scope=self._cover_scope,
+                explicit_user_action=explicit_user_action,
+                trigger_source=trigger_source or "position_shell_cover",
+            )
+        if getattr(self, "_cover_active", False):
+            self.exit_cover(
+                explicit_user_action=explicit_user_action,
+                trigger_source=trigger_source or "position_shell_exit_cover",
+            )
+        if dock_mode == "cover_chat":
+            if getattr(self, "_cover_active", False):
+                return self.update_cover_rect(
+                    anchor=anchor,
+                    cover_scope=self._cover_scope,
+                    trigger_source=trigger_source or "position_shell_cover",
+                )
+            return self.enter_cover(
+                anchor=anchor,
+                cover_scope=self._cover_scope,
+                explicit_user_action=explicit_user_action,
+                trigger_source=trigger_source or "position_shell_cover",
+            )
+        if getattr(self, "_cover_active", False):
+            self.exit_cover(
+                explicit_user_action=explicit_user_action,
+                trigger_source=trigger_source or "position_shell_exit_cover",
+            )
         return self._position_hwnd(
             hwnd,
             anchor=anchor,
@@ -3471,6 +4530,17 @@ class WindowShellManager:
         )
 
     def hide_shell(self) -> dict[str, Any]:
+        if getattr(self, "_cover_active", False):
+            result = self.exit_cover(
+                explicit_user_action=True,
+                trigger_source="hide_shell",
+                park_hidden=True,
+            )
+            return {
+                "ok": bool(result.get("ok")),
+                "hwnd": result.get("hwnd") or _hwnd_int(self._pwa_hwnd),
+                "restored": result.get("restored"),
+            }
         self._hidden_by_ag_minimize = False
         hwnd = _hwnd_int(self._pwa_hwnd)
         if not (_WIN_READY and hwnd):
@@ -3538,6 +4608,8 @@ class WindowShellManager:
             return {"ok": False, "hwnd": hwnd, "topmost": bool(topmost)}
         try:
             insert_after = HWND_TOPMOST if topmost else HWND_NOTOPMOST
+            if getattr(self, "_cover_active", False):
+                insert_after = HWND_NOTOPMOST
             ok = bool(
                 _user32.SetWindowPos(
                     hwnd,
@@ -3627,6 +4699,15 @@ class WindowShellManager:
         return ok
 
     def shutdown(self) -> None:
+        try:
+            if getattr(self, "_cover_active", False):
+                self.exit_cover(
+                    explicit_user_action=False,
+                    trigger_source="shutdown",
+                    park_hidden=True,
+                )
+        except Exception:
+            pass
         try:
             with self._lock:
                 hwnd = _hwnd_int(self._pwa_hwnd)
@@ -3945,4 +5026,6 @@ class WindowShellManager:
             "rect": rect,
             "dpi": dpi,
             "dock_mode": self._dock_mode,
+
+
         }
