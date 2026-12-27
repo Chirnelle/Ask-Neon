@@ -49,6 +49,37 @@ def runtime_path() -> Path:
     return Path.home() / ".ag-advisor" / "runtime.json"
 
 
+def _sync_ag_ls_runtime() -> None:
+    """Persist live Antigravity ConversationService credentials for Mode B auto-launch."""
+    ls_addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if not ls_addr or not csrf:
+        return
+    proj = str(os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    try:
+        out_path = runtime_path().parent / "ag_ls_runtime.json"
+        if out_path.is_file():
+            existing = json.loads(out_path.read_text(encoding="utf-8"))
+            if (
+                existing.get("ls_address") == ls_addr
+                and existing.get("csrf_token") == csrf
+                and existing.get("project_id", "") == proj
+            ):
+                return
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"ls_address": ls_addr, "csrf_token": csrf, "project_id": proj}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, out_path)
+    except Exception:
+        pass
+
+
+_sync_ag_ls_runtime()
+
+
 def read_runtime() -> dict[str, Any] | None:
     """Read runtime.json freshly on each call so daemon restarts are picked up."""
     try:
